@@ -208,6 +208,7 @@ async function boot(){
     data = normalize(lsGet(LOCAL_KEY));
     const oldPw = lsGet("cdp.pw");
     if (!data.pwHash && oldPw){ data.pwHash = oldPw; lsSet(LOCAL_KEY, data); }
+    if (fillDefaults(data.cds)) lsSet(LOCAL_KEY, data);
     render();
   }
 }
@@ -218,17 +219,52 @@ const parse = s => { const [y,m,d] = String(s).split("-").map(Number); return ne
 const fmtDate = s => { if(!s) return "—"; const d = parse(s); return `${String(d.getMonth()+1).padStart(2,"0")}/${String(d.getDate()).padStart(2,"0")}/${d.getFullYear()}`; };
 const isoToday = () => { const t = new Date(); return `${t.getFullYear()}-${String(t.getMonth()+1).padStart(2,"0")}-${String(t.getDate()).padStart(2,"0")}`; };
 const today = () => parse(isoToday());
-const remainingDays = s => Math.max(0, Math.round((parse(s) - today())/86400000));
 const rate = c => `${(+c.apy).toFixed(2)}%`;
-const title = c => c.nickname || `${c.bank || "CD"} CD (${c.tag ? c.tag + "; " : ""}${rate(c)}; ${fmtDate(c.maturity)})`;
+const title = c => c.nickname || `${c.bank || "CD"} CD (${c.tag ? c.tag + "; " : ""}${rate(c)}; ${fmtDate(proj(c).maturity)})`;
 const mask = n => n ? "••••" + String(n).replace(/\s/g,"").slice(-4) : "";
-const annualInt = c => c.balance * c.apy / 100;
-const intToMaturity = c => c.balance * (c.apy/100) * remainingDays(c.maturity) / 365;
+/* ---- growth + automatic renewal ----
+   From the recorded balance and its date (asOf), the value grows daily at the CD's rate
+   (compounded so one year equals the stated rate). With auto-renew on, each maturity rolls
+   into a new term of renewMonths (default 7) at the same rate. */
+const toIso = d => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+const daysBetween = (a,b) => Math.round((parse(b)-parse(a))/86400000);
+function addMonths(iso, n){
+  const d = parse(iso), day = d.getDate(), r = new Date(d.getFullYear(), d.getMonth()+n, 1);
+  r.setDate(Math.min(day, new Date(r.getFullYear(), r.getMonth()+1, 0).getDate()));
+  return toIso(r);
+}
+const renewEvery = c => Math.max(1, Math.round(+c.renewMonths || 7));
+const autoOn = c => c.autoRenew !== false;
+function proj(c, at){
+  at = at || isoToday();
+  const asOf = c.asOf || at, r = (+c.apy||0)/100;
+  const valueAt = to => (+c.balance||0) * Math.pow(1 + r, Math.max(0, daysBetween(asOf, to)) / 365);
+  let maturity = c.maturity; const renewals = [];
+  if (autoOn(c) && maturity){
+    let g = 0;
+    while (parse(maturity) <= parse(at) && g++ < 1000){
+      const next = addMonths(maturity, renewEvery(c));
+      if (parse(maturity) > parse(asOf)) renewals.push({ date:maturity, value:valueAt(maturity), next });
+      maturity = next;
+    }
+  }
+  const stopped = !autoOn(c) && maturity && parse(at) > parse(maturity);
+  const value = valueAt(stopped ? maturity : at);
+  const last = renewals[renewals.length-1];
+  const termStart = last ? last.date : (c.lastRenewal || c.opened || "");
+  const termBegin = last ? last.value : (c.beginBalance!=null && c.beginBalance!=="" ? +c.beginBalance : null);
+  return { value, maturity, renewals, termStart, termBegin, valueAtMaturity: valueAt(maturity), stopped };
+}
+const cur = c => proj(c).value;
+const annualInt = c => cur(c) * c.apy / 100;
+const intToMaturity = c => { const p = proj(c); return Math.max(0, p.valueAtMaturity - p.value); };
 const esc = s => String(s ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
 const newId = p => p + Date.now().toString(36) + Math.random().toString(36).slice(2,6);
-const cdTotal = () => data.cds.reduce((a,c)=>a+c.balance,0);
-const byMaturity = () => [...data.cds].sort((a,b)=>parse(a.maturity)-parse(b.maturity));
-const wRate = list => { const t = list.reduce((a,c)=>a+c.balance,0); return t ? list.reduce((a,c)=>a+c.apy*c.balance,0)/t : 0; };
+const cdTotal = () => data.cds.reduce((a,c)=>a+cur(c),0);
+const byMaturity = () => [...data.cds].sort((a,b)=>parse(proj(a).maturity)-parse(proj(b).maturity));
+const wRate = list => { const t = list.reduce((a,c)=>a+cur(c),0); return t ? list.reduce((a,c)=>a+c.apy*cur(c),0)/t : 0; };
+const renewText = c => autoOn(c) ? `Auto-renews every ${renewEvery(c)} months` : "Auto-renew off";
+const fillDefaults = list => { let changed = false; list.forEach(c => { if (!c.asOf){ c.asOf = isoToday(); changed = true; } }); return changed; };
 
 /* ================= password lock ================= */
 async function hash(pw){
@@ -313,8 +349,11 @@ function cdForm(c, id){
     <label>Interest rate (%)<input id="${id}-apy" type="number" name="apy" step="0.01" min="0" value="${c?(+c.apy).toFixed(2):""}" required></label>
     <label>Term<input id="${id}-term" name="term" value="${v("term")}" placeholder="e.g. 7 months"></label>
     <label>Date opened<input id="${id}-open" type="date" name="opened" value="${v("opened")}"></label>
-    <label>Maturity date<input id="${id}-mat" type="date" name="maturity" value="${v("maturity")}" required></label>
-    <label>Current balance ($)<input id="${id}-bal" type="number" name="balance" step="0.01" min="0" value="${c?(+c.balance).toFixed(2):""}" required></label>
+    <label>Current term maturity<input id="${id}-mat" type="date" name="maturity" value="${v("maturity")}" required></label>
+    <label>Recorded balance ($)<input id="${id}-bal" type="number" name="balance" step="0.01" min="0" value="${c?(+c.balance).toFixed(2):""}" required></label>
+    <label>Balance as of<input id="${id}-asof" type="date" name="asOf" value="${esc(c?.asOf || isoToday())}" required></label>
+    <label>Auto-renew at maturity<select id="${id}-auto" name="autoRenew"><option value="yes" ${!c||autoOn(c)?"selected":""}>Yes</option><option value="no" ${c&&!autoOn(c)?"selected":""}>No</option></select></label>
+    <label>Renew every (months)<input id="${id}-every" type="number" name="renewMonths" min="1" max="120" step="1" value="${c?renewEvery(c):7}" required></label>
     <label>Beginning balance this term ($)<input id="${id}-beg" type="number" name="beginBalance" step="0.01" min="0" value="${c&&c.beginBalance!=null&&c.beginBalance!==""?(+c.beginBalance).toFixed(2):""}"></label>
     <label>Last renewal date<input id="${id}-ren" type="date" name="lastRenewal" value="${v("lastRenewal")}"></label>
     <div class="actions"><button class="btn" type="submit">${c ? "Save changes" : "Add CD"}</button>
@@ -336,8 +375,8 @@ function cdsView(){
         ${data.cds.filter(c=>(c.bank||"Other")===b).map(c=>`
           <div class="row" tabindex="0" data-go="cd-${c.id}">
             <span><a href="#cd-${c.id}">${esc(title(c))}</a>
-              <span class="sub">${c.account?`Account ${esc(mask(c.account))} · `:""}Interest rate ${rate(c)} · Matures ${fmtDate(c.maturity)}</span></span>
-            <span class="bal">${usd(c.balance)}</span>
+              <span class="sub">${c.account?`Account ${esc(mask(c.account))} · `:""}Interest rate ${rate(c)} · Next maturity ${fmtDate(proj(c).maturity)} · ${renewText(c)}</span></span>
+            <span class="bal">${usd(cur(c))}</span>
           </div>`).join("")}
       </div>`).join("") : `<div class="empty">No CDs yet. Add your first CD with the form below.</div>`}
     </div>
@@ -347,13 +386,14 @@ function cdsView(){
     <div class="card">
       <h3>Summary</h3>
       <div class="kv"><span>Number of CDs</span><span>${data.cds.length}</span></div>
-      <div class="kv"><span>Total balance</span><span>${usd(t)}</span></div>
+      <div class="kv"><span>Est. total value today</span><span>${usd(t)}</span></div>
       <div class="kv"><span>Weighted avg. rate</span><span>${wRate(data.cds).toFixed(2)}%</span></div>
       <div class="kv"><span>Est. annual interest</span><span>${usd(data.cds.reduce((a,c)=>a+annualInt(c),0))}</span></div>
+      <div class="note">Values are estimates: each CD grows daily at its rate from its recorded balance and renews automatically at maturity. Update a CD's recorded balance from your statement to correct the estimate.</div>
     </div>
     ${sorted.length ? `<div class="card">
-      <h3>Maturity dates</h3>
-      ${sorted.map(c=>`<div class="kv"><span><a href="#cd-${c.id}">${fmtDate(c.maturity)}</a></span><span class="num">${usd(c.balance)}</span></div>`).join("")}
+      <h3>Next maturity dates</h3>
+      ${sorted.map(c=>`<div class="kv"><span><a href="#cd-${c.id}">${fmtDate(proj(c).maturity)}</a></span><span class="num">${usd(cur(c))}</span></div>`).join("")}
     </div>` : ""}
   </aside>`;
 }
@@ -370,8 +410,17 @@ function historyTable(rows, withCd){
   </table></div>`;
 }
 
+function autoTable(rows, withCd){
+  return `<div class="tbl-wrap"><table>
+    <thead><tr>${withCd?"<th>CD</th>":""}<th${withCd?"":' style="text-align:left"'}>Renewed on</th><th>Balance at renewal</th><th>Rate</th><th>New term</th><th>Next maturity</th></tr></thead>
+    <tbody>${rows.map(r=>`<tr>
+      ${withCd?`<td><a href="#cd-${r.c.id}">${esc(title(r.c))}</a></td>`:""}
+      <td${withCd?"":' style="text-align:left"'}>${fmtDate(r.date)}</td><td>${usd(r.value)}</td><td>${rate(r.c)}</td><td>${renewEvery(r.c)} months</td><td>${fmtDate(r.next)}</td></tr>`).join("")}</tbody>
+  </table></div>`;
+}
+
 function cdDetailView(c){
-  const t = cdTotal(), share = t ? c.balance/t*100 : 0;
+  const p = proj(c), t = cdTotal(), share = t ? p.value/t*100 : 0;
   const hist = data.renewals.filter(r=>r.cdId===c.id).slice().reverse();
   const show = !!revealed[c.id];
   const dash = v => (v===undefined || v===null || v==="") ? "—" : v;
@@ -381,15 +430,15 @@ function cdDetailView(c){
     <div class="card">
       <div class="card-head"><h2>${esc(title(c))}</h2></div>
       <div class="hero">
-        <div class="label">Current balance</div>
-        <div class="big">${usd(c.balance)}</div>
-        <div class="meta">Interest rate ${rate(c)} · Matures ${fmtDate(c.maturity)}</div>
+        <div class="label">Est. value today</div>
+        <div class="big">${usd(p.value)}</div>
+        <div class="meta">Interest rate ${rate(c)} · Next maturity ${fmtDate(p.maturity)} · ${renewText(c)}</div>
       </div>
       <div class="tabs" role="tablist">
         <button type="button" data-t="details">Details</button>
         <button type="button" data-t="interest">Interest</button>
         <button type="button" data-t="renew">Record renewal</button>
-        <button type="button" data-t="history">Renewal history${hist.length?` (${hist.length})`:""}</button>
+        <button type="button" data-t="history">Renewal history${(hist.length+p.renewals.length)?` (${hist.length+p.renewals.length})`:""}</button>
         <button type="button" data-t="edit">Edit</button>
       </div>
       <div class="panel" id="p-details">
@@ -399,13 +448,17 @@ function cdDetailView(c){
           ? `${esc(show ? c.account : mask(c.account))} <button type="button" class="linkbtn" id="toggleAcct">${show?"Hide":"Show"}</button>`
           : `— <button type="button" class="linkbtn" data-tab-jump="edit">Add</button>`}</span></div>
         <div class="kv"><span>Institution</span><span>${esc(dash(c.bank))}</span></div>
-        <div class="kv"><span>Current balance</span><span>${usd(c.balance)}</span></div>
+        <div class="kv"><span>Est. value today</span><span>${usd(p.value)}</span></div>
+        <div class="kv"><span>Recorded balance</span><span>${usd(c.balance)} on ${fmtDate(c.asOf)}</span></div>
         <div class="kv"><span>Date opened</span><span>${fmtDate(c.opened)}</span></div>
-        <div class="kv"><span>Term</span><span>${esc(dash(c.term))}</span></div>
-        <div class="kv"><span>Maturity date</span><span>${fmtDate(c.maturity)}</span></div>
+        <div class="kv"><span>Term</span><span>${esc(c.term || `${renewEvery(c)} months`)}</span></div>
+        <div class="kv"><span>Next maturity date</span><span>${fmtDate(p.maturity)}</span></div>
+        <div class="kv"><span>Renewal</span><span>${autoOn(c) ? `Automatic, every ${renewEvery(c)} months at ${rate(c)}` : (p.stopped ? "Off; matured, no longer earning in this estimate" : "Off")}</span></div>
         <h3>Deposit</h3>
-        <div class="kv"><span>Beginning balance this term</span><span>${c.beginBalance!=null && c.beginBalance!=="" ? usd(c.beginBalance) : "—"}</span></div>
-        <div class="kv"><span>Last renewal date</span><span>${fmtDate(c.lastRenewal)}</span></div>
+        <div class="kv"><span>Beginning balance this term</span><span>${p.termBegin!=null ? usd(p.termBegin) : "—"}</span></div>
+        <div class="kv"><span>Current term started</span><span>${fmtDate(p.termStart)}</span></div>
+        <div class="kv"><span>Est. interest earned this term</span><span>${p.termBegin!=null ? usd(Math.max(0, p.value - p.termBegin)) : "—"}</span></div>
+        <div class="kv"><span>Est. interest since recorded balance</span><span>${usd(Math.max(0, p.value - c.balance))}</span></div>
         <h3>Interest</h3>
         <div class="kv"><span>Interest rate</span><span>${rate(c)}</span></div>
         <div class="kv"><span>Est. annual interest</span><span>${usd(annualInt(c))}</span></div>
@@ -415,22 +468,26 @@ function cdDetailView(c){
       <div class="panel" id="p-interest" hidden>
         <div class="kv"><span>Est. annual interest</span><span>${usd(annualInt(c))}</span></div>
         <div class="kv"><span>Est. monthly interest</span><span>${usd(annualInt(c)/12)}</span></div>
-        <div class="kv"><span>Est. interest through maturity</span><span>${usd(intToMaturity(c))}</span></div>
-        <div class="kv"><span>Est. value at maturity</span><span>${usd(c.balance+intToMaturity(c))}</span></div>
-        <div class="note">Estimates use current balance × interest rate × time remaining. Actual interest depends on the bank's compounding and crediting schedule.</div>
+        <div class="kv"><span>Est. interest through next maturity</span><span>${usd(intToMaturity(c))}</span></div>
+        <div class="kv"><span>Est. value at next maturity</span><span>${usd(p.valueAtMaturity)}</span></div>
+        <div class="kv"><span>Est. value in 1 year</span><span>${usd(proj(c, toIso(new Date(today().getFullYear()+1, today().getMonth(), today().getDate()))).value)}</span></div>
+        <div class="note">Estimates grow the recorded balance daily at the interest rate, so one year adds the stated rate, and assume automatic renewal at the same rate. Actual interest depends on the bank's compounding, crediting schedule and renewal rate.</div>
       </div>
       <div class="panel" id="p-renew" hidden>
         <form class="f" id="renewForm">
-          <label>Renewal date<input id="rn-date" type="date" name="date" value="${esc(c.maturity)}" required></label>
+          <label>Renewal date<input id="rn-date" type="date" name="date" value="${esc(p.maturity)}" required></label>
           <label>New interest rate (%)<input id="rn-apy" type="number" name="apy" step="0.01" min="0" value="${(+c.apy).toFixed(2)}" required></label>
           <label>New maturity date<input id="rn-mat" type="date" name="maturity" required></label>
-          <label>New balance ($)<input id="rn-bal" type="number" name="balance" step="0.01" min="0" value="${(c.balance+intToMaturity(c)).toFixed(2)}" required></label>
+          <label>New balance ($)<input id="rn-bal" type="number" name="balance" step="0.01" min="0" value="${p.valueAtMaturity.toFixed(2)}" required></label>
           <label class="full">Note<input id="rn-note" type="text" name="note" placeholder="Optional, e.g. renewed for 7 months"></label>
           <div class="actions"><button class="btn" type="submit">Save renewal</button><span id="renewMsg"></span></div>
         </form>
       </div>
       <div class="panel" id="p-history" hidden>
-        ${hist.length ? historyTable(hist, false) : `<div class="empty">No renewals recorded for this CD yet.</div>`}
+        <h3>Automatic renewals (estimated)</h3>
+        ${p.renewals.length ? autoTable(p.renewals.map(r=>({c, ...r})).reverse(), false) : `<div class="empty">No automatic renewals yet. ${autoOn(c) ? `This CD renews on ${fmtDate(p.maturity)} for another ${renewEvery(c)} months.` : "Auto-renew is off."}</div>`}
+        <h3>Renewals you recorded</h3>
+        ${hist.length ? historyTable(hist, false) : `<div class="empty">None recorded.</div>`}
       </div>
       <div class="panel" id="p-edit" hidden>${cdForm(c, "editCdForm")}</div>
     </div>
@@ -439,7 +496,7 @@ function cdDetailView(c){
     <div class="card">
       <h3>Other CDs</h3>
       ${data.cds.filter(x=>x.id!==c.id).map(x=>`
-        <div class="kv"><span><a href="#cd-${x.id}">${esc(title(x))}</a></span><span class="num">${usd(x.balance)}</span></div>`).join("") || `<div class="empty">No other CDs.</div>`}
+        <div class="kv"><span><a href="#cd-${x.id}">${esc(title(x))}</a></span><span class="num">${usd(cur(x))}</span></div>`).join("") || `<div class="empty">No other CDs.</div>`}
     </div>
   </aside>`;
 }
@@ -455,28 +512,33 @@ function interestView(){
     <div class="card">
       <div class="card-head"><h2>Estimated interest by CD</h2><span class="amt">${usd(sum(intToMaturity))}</span></div>
       <div class="tbl-wrap"><table>
-        <thead><tr><th>CD</th><th>Balance</th><th>Rate</th><th>Annual</th><th>Monthly</th><th>Through maturity</th><th>Value at maturity</th></tr></thead>
+        <thead><tr><th>CD</th><th>Value today</th><th>Rate</th><th>Annual</th><th>Monthly</th><th>To next maturity</th><th>Value at next maturity</th></tr></thead>
         <tbody>${cds.map(c=>`<tr>
           <td><a href="#cd-${c.id}">${esc(title(c))}</a></td>
-          <td>${usd(c.balance)}</td><td>${rate(c)}</td><td>${usd(annualInt(c))}</td>
-          <td>${usd(annualInt(c)/12)}</td><td>${usd(intToMaturity(c))}</td><td>${usd(c.balance+intToMaturity(c))}</td></tr>`).join("")}
+          <td>${usd(cur(c))}</td><td>${rate(c)}</td><td>${usd(annualInt(c))}</td>
+          <td>${usd(annualInt(c)/12)}</td><td>${usd(intToMaturity(c))}</td><td>${usd(proj(c).valueAtMaturity)}</td></tr>`).join("")}
         </tbody>
         <tfoot><tr><td>Total</td><td>${usd(t)}</td><td>${wRate(cds).toFixed(2)}%</td>
           <td>${usd(sum(annualInt))}</td><td>${usd(sum(annualInt)/12)}</td><td>${usd(sum(intToMaturity))}</td><td>${usd(t+sum(intToMaturity))}</td></tr></tfoot>
       </table></div>
-      <div class="note">Estimates use current balance × interest rate × time remaining. The total rate is weighted by balance.</div>
+      <div class="note">Estimates grow each recorded balance daily at its interest rate and assume automatic renewal at the same rate. The total rate is weighted by value.</div>
     </div>
   </section>`;
 }
 
 function renewalsView(){
   const rows = data.renewals.slice().reverse();
+  const autoRows = data.cds.flatMap(c => proj(c).renewals.map(r=>({c, ...r}))).sort((a,b)=>parse(b.date)-parse(a.date));
   return `
   <section>
     <h1>Renewal records</h1>
     <div class="card">
-      <div class="card-head"><h2>All renewals</h2><span class="amt">${rows.length}</span></div>
-      ${rows.length ? historyTable(rows, true) : `<div class="empty">No renewals recorded yet. Open a CD and use the “Record renewal” tab when it renews.</div>`}
+      <div class="card-head"><h2>Renewals you recorded</h2><span class="amt">${rows.length}</span></div>
+      ${rows.length ? historyTable(rows, true) : `<div class="empty">No renewals recorded yet. Open a CD and use the “Record renewal” tab to enter the actual figures from your statement.</div>`}
+    </div>
+    <div class="card">
+      <div class="card-head"><h2>Automatic renewals (estimated)</h2><span class="amt">${autoRows.length}</span></div>
+      ${autoRows.length ? autoTable(autoRows, true) : `<div class="empty">No automatic renewals yet. Upcoming: ${byMaturity().filter(autoOn).map(c=>`${esc(title(c))} on ${fmtDate(proj(c).maturity)}`).join("; ") || "none"}.</div>`}
     </div>
   </section>`;
 }
@@ -563,7 +625,8 @@ function render(){
     const num = k => f.get(k)==="" ? "" : +f.get(k);
     return { nickname:f.get("nickname").trim(), bank:f.get("bank").trim(), tag:f.get("tag").trim(), account:f.get("account").trim(),
              apy:+f.get("apy"), term:f.get("term").trim(), opened:f.get("opened"), maturity:f.get("maturity"),
-             balance:+f.get("balance"), beginBalance:num("beginBalance"), lastRenewal:f.get("lastRenewal") };
+             balance:+f.get("balance"), beginBalance:num("beginBalance"), lastRenewal:f.get("lastRenewal"),
+             asOf:f.get("asOf") || isoToday(), autoRenew:f.get("autoRenew") !== "no", renewMonths:Math.max(1, Math.round(+f.get("renewMonths") || 7)) };
   };
   on("addCdForm","onsubmit", e => {
     e.preventDefault(); data.cds.push({ id:newId("cd"), ...readCd(fd(e)) }); save(); render(); toast("CD added.");
@@ -582,7 +645,7 @@ function render(){
     if (parse(newMat) <= parse(f.get("date"))){ msg.className="err"; msg.textContent="New maturity must be after the renewal date."; return; }
     data.renewals.push({ cdId:c.id, date:f.get("date"), oldApy:c.apy, newApy:+f.get("apy"),
       oldMaturity:c.maturity, newMaturity:newMat, oldBalance:c.balance, newBalance:+f.get("balance"), note:f.get("note").trim() });
-    Object.assign(c, { apy:+f.get("apy"), maturity:newMat, balance:+f.get("balance"), beginBalance:+f.get("balance"), lastRenewal:f.get("date") });
+    Object.assign(c, { apy:+f.get("apy"), maturity:newMat, balance:+f.get("balance"), asOf:f.get("date"), beginBalance:+f.get("balance"), lastRenewal:f.get("date") });
     save(); tabState[r.tabKey] = "history"; render(); toast("Renewal saved.");
   });
 
@@ -626,6 +689,7 @@ function render(){
     try { parsed = normalize(JSON.parse(document.getElementById("imp-json").value)); }
     catch(err){ msg.className="err"; msg.textContent="That text is not valid JSON."; return; }
     confirmInline(document.getElementById("importBtn"), `Replace current data with ${parsed.cds.length} CDs?`, "Replace", () => {
+      fillDefaults(parsed.cds);
       Object.assign(data, { cds:parsed.cds, renewals:parsed.renewals });
       save(); location.hash = "cds"; render(); toast("Backup restored.");
     });
@@ -637,6 +701,13 @@ function render(){
   window.scrollTo(0,0);
 }
 window.addEventListener("hashchange", render);
+let renderedDay = isoToday();
+setInterval(() => {
+  if (isoToday() === renderedDay || !data || !unlocked()) return;
+  const ae = document.activeElement;
+  if (ae && ae.closest && ae.closest("form")) return;
+  renderedDay = isoToday(); render();
+}, 60000);
 document.addEventListener("focusout", () => setTimeout(()=>{ if (render.pending && !(document.activeElement && document.activeElement.closest && document.activeElement.closest("form"))) render(); }, 0));
 boot();
 </script>
