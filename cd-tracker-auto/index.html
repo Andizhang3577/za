@@ -261,7 +261,6 @@ const newId = p => p + Date.now().toString(36) + Math.random().toString(36).slic
 const cdTotal = () => data.cds.reduce((a,c)=>a+cur(c),0);
 const byMaturity = () => [...data.cds].sort((a,b)=>parse(proj(a).maturity)-parse(proj(b).maturity));
 const wRate = list => { const t = list.reduce((a,c)=>a+cur(c),0); return t ? list.reduce((a,c)=>a+c.apy*cur(c),0)/t : 0; };
-const renewText = c => autoOn(c) ? `Auto-renews every ${renewEvery(c)} months` : "Auto-renew off";
 const fillDefaults = list => { let changed = false; list.forEach(c => { if (!c.asOf){ c.asOf = isoToday(); changed = true; } }); return changed; };
 
 /* ================= password lock ================= */
@@ -373,7 +372,7 @@ function cdsView(){
         ${data.cds.filter(c=>(c.bank||"Other")===b).map(c=>`
           <div class="row" tabindex="0" data-go="cd-${c.id}">
             <span><a href="#cd-${c.id}">${esc(title(c))}</a>
-              <span class="sub">${c.account?`Account ${esc(mask(c.account))} · `:""}Interest rate ${rate(c)} · Next maturity ${fmtDate(proj(c).maturity)} · ${renewText(c)}</span></span>
+              <span class="sub">${c.account?`Account ${esc(mask(c.account))} · `:""}Interest rate ${rate(c)} · Next maturity ${fmtDate(proj(c).maturity)}</span></span>
             <span class="bal">${usd(cur(c))}</span>
           </div>`).join("")}
       </div>`).join("") : `<div class="empty">No CDs yet. Add your first CD with the form below.</div>`}
@@ -430,7 +429,7 @@ function cdDetailView(c){
       <div class="hero">
         <div class="label">Est. value today</div>
         <div class="big">${usd(p.value)}</div>
-        <div class="meta">Interest rate ${rate(c)} · Next maturity ${fmtDate(p.maturity)} · ${renewText(c)}</div>
+        <div class="meta">Interest rate ${rate(c)} · Next maturity ${fmtDate(p.maturity)}</div>
       </div>
       <div class="tabs" role="tablist">
         <button type="button" data-t="details">Details</button>
