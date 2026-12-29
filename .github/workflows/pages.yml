@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - "cd-tracker/index.html"
+      - "cd-tracker-auto/index.html"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -24,11 +25,14 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      # Publish only the page itself; no data files are deployed.
+      # Publish only the pages themselves; no data files are deployed.
+      # /      -> original tracker
+      # /auto/ -> version with daily growth and automatic renewal
       - name: Build site
         run: |
-          mkdir _site
+          mkdir -p _site/auto
           cp cd-tracker/index.html _site/index.html
+          cp cd-tracker-auto/index.html _site/auto/index.html
           touch _site/.nojekyll
       - uses: actions/upload-pages-artifact@v3
         with:
