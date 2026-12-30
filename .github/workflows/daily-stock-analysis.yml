@@ -73,6 +73,17 @@ jobs:
           fi
           [ "$missing" = 0 ] || exit 1
 
+          # Pasted secrets can carry stray whitespace. Google shows app passwords
+          # in groups that copy with non-breaking spaces, which break SMTP login.
+          for name in EMAIL_SENDER EMAIL_PASSWORD EMAIL_RECEIVERS GEMINI_API_KEY DEEPSEEK_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY; do
+            clean=$(python -c 'import os, sys; print("".join(os.environ[sys.argv[1]].split()))' "$name")
+            if [ "$clean" != "${!name}" ]; then
+              echo "::add-mask::$clean"
+              echo "Removed whitespace from $name"
+              export "$name=$clean"
+            fi
+          done
+
           args=()
           [ "$FORCE_RUN" != "true" ] || args+=(--force-run)
           log="$RUNNER_TEMP/run.log"
@@ -88,10 +99,17 @@ jobs:
           elif grep -q "Email sent successfully" "$log"; then
             echo "Report emailed."
             exit 0
+          elif grep -q "Analysis pipeline execution failed" "$log"; then
+            # main.py also exits 0 for this one.
+            echo "::error::Analysis crashed before the email step"
           else
             echo "::error::Analysis finished but no email was sent"
           fi
-          # Fixed hints only: raw log lines could expose the stock list.
+          # Only email errors, stock counts and fixed hints are printed: other
+          # log lines could expose the stock list.
+          grep -oE "(Failed to send email|Email send failed): .*" "$log" | sort -u | head -5 || true
+          grep -oE "Succeeded: [0-9]+, failed: [0-9]+" "$log" | tail -1 || true
+          ! grep -q "Failed to send merged notification" "$log" || echo "Hint: a report was generated, but sending it failed."
           ! grep -q "Email send failed: authentication error" "$log" || echo "Hint: the mailbox rejected EMAIL_PASSWORD (use an app password)."
           ! grep -qiE "AuthenticationError|invalid api key|API key not valid" "$log" || echo "Hint: an AI or data API key may have been rejected."
           ! grep -qiE "RateLimitError|quota" "$log" || echo "Hint: an API rate limit or quota may have been hit."
