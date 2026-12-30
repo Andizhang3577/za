@@ -1,0 +1,98 @@
+# Runs https://github.com/ZhuLinsen/daily_stock_analysis and emails the report.
+#
+# This repository is public, so its run logs are too. Addresses, keys and the
+# stock list are read from Secrets, the program's own output is not printed,
+# and reports are not uploaded as artifacts.
+#
+# Required secrets: STOCK_LIST, EMAIL_SENDER, EMAIL_PASSWORD, and one AI key.
+name: Daily stock analysis
+
+on:
+  schedule:
+    - cron: "7 10 * * 1-5" # 18:07 Beijing time, Monday to Friday
+  workflow_dispatch:
+    inputs:
+      force_run:
+        description: "Run even if the markets are closed today"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-stock-analysis
+  cancel-in-progress: false
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # Pinned to a reviewed commit: this third-party code receives the secrets.
+      - uses: actions/checkout@v4
+        with:
+          repository: ZhuLinsen/daily_stock_analysis
+          ref: f697714e94d5c9715a06282d2960ef4da29dd4ae
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -q -r requirements.txt
+      - name: Analyze and email
+        env:
+          STOCK_LIST: ${{ secrets.STOCK_LIST }}
+          EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          EMAIL_RECEIVERS: ${{ secrets.EMAIL_RECEIVERS }} # empty = send to EMAIL_SENDER
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
+          GEMINI_MODEL_FALLBACK: ${{ vars.GEMINI_MODEL_FALLBACK || 'gemini-3.5-flash-lite' }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_MODEL: ${{ vars.ANTHROPIC_MODEL || 'claude-sonnet-5-5' }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          TAVILY_API_KEYS: ${{ secrets.TAVILY_API_KEYS }} # optional, news search
+          MARKET_REVIEW_REGION: ${{ vars.MARKET_REVIEW_REGION || 'cn' }}
+          MERGE_EMAIL_NOTIFICATION: "true"
+          REPORT_LANGUAGE: zh
+          TZ: Asia/Shanghai
+          FORCE_RUN: ${{ inputs.force_run }}
+        run: |
+          missing=0
+          for name in STOCK_LIST EMAIL_SENDER EMAIL_PASSWORD; do
+            if [ -z "${!name}" ]; then echo "::error::Missing secret: $name"; missing=1; fi
+          done
+          if [ -z "$GEMINI_API_KEY$DEEPSEEK_API_KEY$ANTHROPIC_API_KEY$OPENAI_API_KEY" ]; then
+            echo "::error::Missing AI key: set GEMINI_API_KEY, DEEPSEEK_API_KEY, ANTHROPIC_API_KEY or OPENAI_API_KEY"
+            missing=1
+          fi
+          [ "$missing" = 0 ] || exit 1
+
+          args=()
+          [ "$FORCE_RUN" != "true" ] || args+=(--force-run)
+          log="$RUNNER_TEMP/run.log"
+          rc=0
+          python main.py "${args[@]}" > "$log" 2>&1 || rc=$?
+
+          if [ "$rc" != 0 ]; then
+            echo "::error::Analysis failed (exit code $rc)"
+          elif grep -q "All relevant markets are closed today" "$log"; then
+            echo "Markets are closed today; no email sent."
+            exit 0
+          # main.py exits 0 even when the email could not be sent.
+          elif grep -q "Email sent successfully" "$log"; then
+            echo "Report emailed."
+            exit 0
+          else
+            echo "::error::Analysis finished but no email was sent"
+          fi
+          # Fixed hints only: raw log lines could expose the stock list.
+          ! grep -q "Email send failed: authentication error" "$log" || echo "Hint: the mailbox rejected EMAIL_PASSWORD (use an app password)."
+          ! grep -qiE "AuthenticationError|invalid api key|API key not valid" "$log" || echo "Hint: an AI or data API key may have been rejected."
+          ! grep -qiE "RateLimitError|quota" "$log" || echo "Hint: an API rate limit or quota may have been hit."
+          exit 1
