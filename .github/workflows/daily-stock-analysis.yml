@@ -16,6 +16,10 @@ on:
         description: "Run even if the markets are closed today"
         type: boolean
         default: false
+      email_test_only:
+        description: "Only send a short test email (no analysis, no AI usage)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -27,7 +31,7 @@ concurrency:
 jobs:
   analyze:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       # Pinned to a reviewed commit: this third-party code receives the secrets.
       - uses: actions/checkout@v4
@@ -60,8 +64,13 @@ jobs:
           MARKET_REVIEW_REGION: ${{ vars.MARKET_REVIEW_REGION || 'cn' }}
           MERGE_EMAIL_NOTIFICATION: "true"
           REPORT_LANGUAGE: zh
+          # One stock at a time with a request delay, as in the upstream workflow.
+          MAX_WORKERS: "1"
+          GEMINI_REQUEST_DELAY: "3.0"
+          PER_STOCK_TIMEOUT_SECONDS: "900" # upstream default is 300
           TZ: Asia/Shanghai
           FORCE_RUN: ${{ inputs.force_run }}
+          EMAIL_TEST_ONLY: ${{ inputs.email_test_only }}
         run: |
           missing=0
           for name in STOCK_LIST EMAIL_SENDER EMAIL_PASSWORD; do
@@ -73,11 +82,68 @@ jobs:
           fi
           [ "$missing" = 0 ] || exit 1
 
+          # Pasted secrets can carry stray whitespace. Google shows app passwords
+          # in groups that copy with non-breaking spaces, which break SMTP login.
+          for name in EMAIL_SENDER EMAIL_PASSWORD EMAIL_RECEIVERS GEMINI_API_KEY DEEPSEEK_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY; do
+            clean=$(python -c 'import os, sys; print("".join(os.environ[sys.argv[1]].split()))' "$name")
+            if [ "$clean" != "${!name}" ]; then
+              echo "::add-mask::$clean"
+              echo "Removed whitespace from $name"
+              export "$name=$clean"
+            fi
+          done
+
+          # Check the mailbox login first, so a bad login costs no AI usage.
+          cat > "$RUNNER_TEMP/check_email.py" <<'PY'
+          import os, smtplib, sys
+          sys.path.insert(0, os.getcwd())
+          from email.message import EmailMessage
+          from src.notification_sender.email_sender import SMTP_CONFIGS
+
+          sender, password = os.environ["EMAIL_SENDER"], os.environ["EMAIL_PASSWORD"]
+          domain = sender.split("@")[-1].lower()
+          cfg = SMTP_CONFIGS.get(domain)
+          if "@" not in sender or cfg is None:
+              sys.exit("::error::EMAIL_SENDER is not a full address at a supported provider")
+          if domain == "gmail.com" and len(password) != 16:
+              print("::warning::EMAIL_PASSWORD is not 16 characters, so it is not a Gmail app password")
+          stage = "connect"
+          try:
+              if cfg["ssl"]:
+                  server = smtplib.SMTP_SSL(cfg["server"], cfg["port"], timeout=30)
+              else:
+                  server = smtplib.SMTP(cfg["server"], cfg["port"], timeout=30)
+                  server.starttls()
+              stage = "login"
+              server.login(sender, password)
+              if os.environ.get("EMAIL_TEST_ONLY") == "true":
+                  stage = "send"
+                  msg = EmailMessage()
+                  msg["Subject"] = "每日股票分析：测试邮件"
+                  msg["From"] = sender
+                  msg["To"] = os.environ.get("EMAIL_RECEIVERS") or sender
+                  msg.set_content("邮箱配置正确，每日股票分析报告会发到这里。")
+                  server.send_message(msg)
+              server.quit()
+          except Exception as e:
+              sys.exit(f"::error::Email {stage} failed at {cfg['server']}: {type(e).__name__}: {e}".replace("\n", " "))
+          print(f"Email {stage} OK at {cfg['server']}")
+          PY
+          python "$RUNNER_TEMP/check_email.py"
+          [ "$EMAIL_TEST_ONLY" != "true" ] || exit 0
+
           args=()
           [ "$FORCE_RUN" != "true" ] || args+=(--force-run)
           log="$RUNNER_TEMP/run.log"
           rc=0
           python main.py "${args[@]}" > "$log" 2>&1 || rc=$?
+
+          # Counts only, no stock codes or names.
+          grep -oE "Succeeded: [0-9]+, failed: [0-9]+" "$log" | tail -1 || true
+          for reason in "Data fetch failed" "Analysis result marked as failed" "Task execution failed" "Single-stock analysis timed out" "analysis failed:" "Unexpected error during processing" "Skipping unsupported target" "JSON parse failed" "API key not valid" "RESOURCE_EXHAUSTED"; do
+            n=$(grep -c "$reason" "$log") || true
+            [ "$n" = 0 ] || echo "Log lines with '$reason': $n"
+          done
 
           if [ "$rc" != 0 ]; then
             echo "::error::Analysis failed (exit code $rc)"
@@ -88,10 +154,16 @@ jobs:
           elif grep -q "Email sent successfully" "$log"; then
             echo "Report emailed."
             exit 0
+          elif grep -q "Analysis pipeline execution failed" "$log"; then
+            # main.py also exits 0 for this one.
+            echo "::error::Analysis crashed before the email step"
           else
             echo "::error::Analysis finished but no email was sent"
           fi
-          # Fixed hints only: raw log lines could expose the stock list.
+          # Only email errors, stock counts and fixed hints are printed: other
+          # log lines could expose the stock list.
+          grep -oE "(Failed to send email|Email send failed): .*" "$log" | sort -u | head -5 || true
+          ! grep -q "Failed to send merged notification" "$log" || echo "Hint: a report was generated, but sending it failed."
           ! grep -q "Email send failed: authentication error" "$log" || echo "Hint: the mailbox rejected EMAIL_PASSWORD (use an app password)."
           ! grep -qiE "AuthenticationError|invalid api key|API key not valid" "$log" || echo "Hint: an AI or data API key may have been rejected."
           ! grep -qiE "RateLimitError|quota" "$log" || echo "Hint: an API rate limit or quota may have been hit."
