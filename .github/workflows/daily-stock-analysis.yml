@@ -31,7 +31,7 @@ concurrency:
 jobs:
   analyze:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       # Pinned to a reviewed commit: this third-party code receives the secrets.
       - uses: actions/checkout@v4
@@ -64,6 +64,10 @@ jobs:
           MARKET_REVIEW_REGION: ${{ vars.MARKET_REVIEW_REGION || 'cn' }}
           MERGE_EMAIL_NOTIFICATION: "true"
           REPORT_LANGUAGE: zh
+          # One stock at a time with a request delay, as in the upstream workflow.
+          MAX_WORKERS: "1"
+          GEMINI_REQUEST_DELAY: "3.0"
+          PER_STOCK_TIMEOUT_SECONDS: "900" # upstream default is 300
           TZ: Asia/Shanghai
           FORCE_RUN: ${{ inputs.force_run }}
           EMAIL_TEST_ONLY: ${{ inputs.email_test_only }}
@@ -136,7 +140,7 @@ jobs:
 
           # Counts only, no stock codes or names.
           grep -oE "Succeeded: [0-9]+, failed: [0-9]+" "$log" | tail -1 || true
-          for reason in "Data fetch failed" "Analysis result marked as failed" "Task execution failed" "JSON parse failed" "API key not valid" "RESOURCE_EXHAUSTED"; do
+          for reason in "Data fetch failed" "Analysis result marked as failed" "Task execution failed" "Single-stock analysis timed out" "analysis failed:" "Unexpected error during processing" "Skipping unsupported target" "JSON parse failed" "API key not valid" "RESOURCE_EXHAUSTED"; do
             n=$(grep -c "$reason" "$log") || true
             [ "$n" = 0 ] || echo "Log lines with '$reason': $n"
           done
